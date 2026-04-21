@@ -155,6 +155,11 @@ output_format_group.add_argument(
     help="Return raw logits without processing. Supported only classification tasks such as token classification, text classification and fill-mask.",
 )
 parser.add_argument(
+    "--return_token_offsets",
+    action="store_true",
+    help="Return token offsets (start and end character positions) for token classification tasks.",
+)
+parser.add_argument(
     "--disable_log_requests", action="store_true", help="Disable logging requests"
 )
 
@@ -314,6 +319,7 @@ def load_model():
                 request_logger=request_logger,
                 return_probabilities=kwargs.get("return_probabilities", False),
                 return_raw_logits=kwargs.get("return_raw_logits", False),
+                return_token_offsets=kwargs.get("return_token_offsets", False),
             )
     model.load()
     return model

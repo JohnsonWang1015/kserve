@@ -153,6 +153,21 @@ def bert_token_classification():
 
 
 @pytest.fixture(scope="module")
+def bert_token_classification_return_offsets():
+    model = HuggingfaceEncoderModel(
+        "bert-large-cased-finetuned-conll03-english",
+        model_id_or_path="dbmdz/bert-large-cased-finetuned-conll03-english",
+        do_lower_case=True,
+        add_special_tokens=False,
+        dtype=torch.float32,
+        return_token_offsets=True,
+    )
+    model.load()
+    yield model
+    model.stop()
+
+
+@pytest.fixture(scope="module")
 def openai_gpt_model():
     model = HuggingfaceGenerativeModel(
         "openai-gpt",
@@ -328,6 +343,41 @@ async def test_bert_token_classification(bert_token_classification):
             [[0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
         ]
     }
+
+
+@pytest.mark.asyncio
+async def test_bert_token_classification_return_offsets(
+    bert_token_classification_return_offsets,
+):
+    request = "HuggingFace is a company based in Paris and New York"
+    response, _ = await bert_token_classification_return_offsets(
+        {"instances": [request]}, headers={}
+    )
+    predictions = response["predictions"]
+    assert len(predictions) == 1
+    # Each token should have label, start, and end keys
+    token_results = predictions[0]
+    assert isinstance(token_results, list)
+    for token_result in token_results:
+        assert "label" in token_result
+        assert "start" in token_result
+        assert "end" in token_result
+        assert isinstance(token_result["start"], int)
+        assert isinstance(token_result["end"], int)
+        assert token_result["end"] >= token_result["start"]
+    # Verify the label predictions match the non-offset version
+    labels = [t["label"] for t in token_results]
+    assert labels == [0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    # Verify specific offsets for known tokens
+    # "hugging" is the first subword of "HuggingFace", starts at 0, ends at 7
+    assert token_results[0]["start"] == 0
+    assert token_results[0]["end"] == 7
+    # "##face" is the second subword, starts at 7, ends at 11
+    assert token_results[1]["start"] == 7
+    assert token_results[1]["end"] == 11
+    # "is" starts at 12, ends at 14
+    assert token_results[2]["start"] == 12
+    assert token_results[2]["end"] == 14
 
 
 @pytest.mark.asyncio

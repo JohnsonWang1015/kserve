@@ -101,6 +101,7 @@ class HuggingfaceEncoderModel(Model, OpenAIEncoderModel):  # pylint:disable=c-ex
         return_probabilities: bool = False,
         request_logger: Optional[RequestLogger] = None,
         return_raw_logits: bool = False,
+        return_token_offsets: bool = False,
     ):
         super().__init__(model_name)
         self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -116,6 +117,7 @@ class HuggingfaceEncoderModel(Model, OpenAIEncoderModel):  # pylint:disable=c-ex
         self.trust_remote_code = trust_remote_code
         self.return_probabilities = return_probabilities
         self.return_raw_logits = return_raw_logits
+        self.return_token_offsets = return_token_offsets
         self.request_logger = request_logger
 
         if model_config:
@@ -221,6 +223,12 @@ class HuggingfaceEncoderModel(Model, OpenAIEncoderModel):  # pylint:disable=c-ex
         self._log_request(request_id, instances)
         # Serialize to tensor
         predictor_config = kserve_context.get_predictor_config()
+        # Request offset mappings for token classification when return_token_offsets is enabled
+        return_offsets = (
+            self.return_token_offsets
+            and self.task == MLTask.token_classification
+        )
+
         if predictor_config and predictor_config.predictor_host:
             inputs = self._tokenizer(
                 instances,
@@ -228,11 +236,14 @@ class HuggingfaceEncoderModel(Model, OpenAIEncoderModel):  # pylint:disable=c-ex
                 add_special_tokens=self.add_special_tokens,
                 return_tensors=TensorType.NUMPY,
                 return_token_type_ids=self.return_token_type_ids,
+                return_offsets_mapping=return_offsets,
                 padding=True,
                 truncation=True,
             )
             context["payload"] = payload
             context["input_ids"] = inputs["input_ids"]
+            if return_offsets:
+                context["offset_mapping"] = inputs.pop("offset_mapping").tolist()
             if self.task == MLTask.text_embedding:
                 context["attention_mask"] = inputs["attention_mask"]
             infer_inputs = []
@@ -256,11 +267,14 @@ class HuggingfaceEncoderModel(Model, OpenAIEncoderModel):  # pylint:disable=c-ex
                 add_special_tokens=self.add_special_tokens,
                 return_tensors=TensorType.PYTORCH,
                 return_token_type_ids=self.return_token_type_ids,
+                return_offsets_mapping=return_offsets,
                 padding=True,
                 truncation=True,
             )
             context["payload"] = payload
             context["input_ids"] = inputs["input_ids"]
+            if return_offsets:
+                context["offset_mapping"] = inputs.pop("offset_mapping").tolist()
             if self.task == MLTask.text_embedding:
                 context["attention_mask"] = inputs["attention_mask"]
             return inputs
@@ -313,7 +327,10 @@ class HuggingfaceEncoderModel(Model, OpenAIEncoderModel):  # pylint:disable=c-ex
             inferences = self._process_fill_mask(normalized_outputs, input_ids)
             return get_predict_response(request, inferences, self.name)
         elif self.task == MLTask.token_classification:
-            inferences = self._process_token_classification(normalized_outputs)
+            offset_mapping = context.get("offset_mapping")
+            inferences = self._process_token_classification(
+                normalized_outputs, offset_mapping
+            )
             return get_predict_response(request, inferences, self.name)
         elif self.task == MLTask.text_embedding:
             inferences = self._process_text_embedding(
@@ -472,16 +489,21 @@ class HuggingfaceEncoderModel(Model, OpenAIEncoderModel):  # pylint:disable=c-ex
         return decoded_probabilities
 
     def _process_token_classification(
-        self, outputs: Tensor
+        self,
+        outputs: Tensor,
+        offset_mapping: Optional[List] = None,
     ) -> List[Union[List, List[Dict]]]:
         """
         Process outputs for token classification task.
 
         Args:
             outputs: Model output tensor
+            offset_mapping: Optional list of offset mappings from the tokenizer,
+                each entry is a list of (start, end) tuples per token
 
         Returns:
-            List of processed token classifications (indices or probability dictionaries)
+            List of processed token classifications (indices or probability dictionaries),
+            optionally with offset information
         """
         inferences = []
         num_rows = outputs.shape[0]
@@ -491,23 +513,41 @@ class HuggingfaceEncoderModel(Model, OpenAIEncoderModel):  # pylint:disable=c-ex
             if self.return_raw_logits:
                 token_logits = []
                 output = output.cpu() if output.is_cuda else output
-                for values in output.squeeze(0):
-                    token_logits.append(
-                        {j: values[j].item() for j in range(values.size(0))}
-                    )
+                for idx, values in enumerate(output.squeeze(0)):
+                    token_result = {
+                        j: values[j].item() for j in range(values.size(0))
+                    }
+                    if offset_mapping is not None:
+                        token_result["start"] = offset_mapping[i][idx][0]
+                        token_result["end"] = offset_mapping[i][idx][1]
+                    token_logits.append(token_result)
                 inferences.append(token_logits)
             elif self.return_probabilities:
                 probs = torch.softmax(output, dim=-1)
                 probs = probs.cpu() if probs.is_cuda else probs
                 token_probs = []
-                for values in probs.squeeze(0):
-                    token_probs.append(
-                        {j: float(f"{values[j]:.4f}") for j in range(values.size(0))}
-                    )
+                for idx, values in enumerate(probs.squeeze(0)):
+                    token_result = {
+                        j: float(f"{values[j]:.4f}") for j in range(values.size(0))
+                    }
+                    if offset_mapping is not None:
+                        token_result["start"] = offset_mapping[i][idx][0]
+                        token_result["end"] = offset_mapping[i][idx][1]
+                    token_probs.append(token_result)
                 inferences.append(token_probs)
             else:
                 predictions = torch.argmax(output, dim=2)
-                inferences.append(predictions.tolist())
+                if offset_mapping is not None:
+                    result = []
+                    for idx, pred in enumerate(predictions.squeeze(0).tolist()):
+                        result.append({
+                            "label": pred,
+                            "start": offset_mapping[i][idx][0],
+                            "end": offset_mapping[i][idx][1],
+                        })
+                    inferences.append(result)
+                else:
+                    inferences.append(predictions.tolist())
 
         return inferences
 
